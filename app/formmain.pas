@@ -1217,6 +1217,7 @@ type
     procedure DoApplyInitialWindowPos;
     procedure InitConfirmPanel;
     procedure InitPyEngine;
+    procedure AppOnIdle(Sender: TObject; var Done: Boolean);
     procedure InitFrameEvents(F: TEditorFrame);
     procedure InitStatusbar;
     procedure InitGroups;
@@ -3297,6 +3298,12 @@ begin
       MsgLogConsole('ERROR: Cannot init Python, check contents of '+EControlErrorLogFilename);
     end;
   end;
+
+  // Release the GIL while the main loop waits for messages (option
+  // "py_release_gil_when_idle"): fixes plugin background threads being
+  // starved while the app is idle. Must run after InitPyEngine and after
+  // options are loaded; see TfmMain.AppOnIdle.
+  Application.OnIdle:= @AppOnIdle;
 
   if not AppManagerThread.Finished then
     AppManagerThread.WaitFor; //before LoadPlugins (for LexerDetecter)
@@ -6637,6 +6644,43 @@ begin
   begin
     NTick:= GetTickCount64-NTick;
     MsgLogConsole(Format('Loaded Python library: %dms', [NTick]));
+  end;
+end;
+
+procedure TfmMain.AppOnIdle(Sender: TObject; var Done: Boolean);
+begin
+  Done:= true;
+  if not UiOps.PyReleaseGILWhenIdle then exit;
+  if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
+
+  // The whole point of this handler: the engine's main thread OWNS the
+  // interpreter lock whenever it is not running Python bytecode (nothing
+  // ever calls PyEval_SaveThread when the thread returns to the message
+  // loop), so plugin background threads -- threading.Thread pools like
+  // cuda_differ2's folder-compare scan -- can take the GIL only during
+  // the microseconds a timer callback executes, and starve for the rest
+  // (the "GIL convoy": one syscall per timer period, e.g. one directory
+  // listing per ~200 ms). Drop the lock for the duration of the wait:
+  //
+  // Windows: block here exactly like LCL's WaitMessage would, but with
+  // the GIL released, waking the instant ANY message is queued -- input
+  // latency is unchanged, and the widgetset's own wait after us (Done
+  // stays true) returns immediately because a message is already there.
+  //
+  // Other widgetsets: no portable "wait for a message with the GIL
+  // released", so a short bounded sleep instead -- plugin timers (the
+  // differ's GIL heartbeat) keep waking the loop, and the lock is free
+  // for the sleep's duration.
+  AppPython.ReleaseGILForIdleWait;
+  try
+    {$ifdef windows}
+    if Windows.MsgWaitForMultipleObjects(0, nil, false, INFINITE, QS_ALLINPUT)=WAIT_FAILED then
+      Sleep(1);
+    {$else}
+    Sleep(10);
+    {$endif}
+  finally
+    AppPython.ReacquireGILAfterIdleWait;
   end;
 end;
 

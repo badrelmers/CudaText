@@ -277,6 +277,10 @@ type
 
     LogPluginIniting: boolean;
     LogSessions: boolean;
+    // Release the Python GIL while the main thread waits for OS messages
+    // (user.json "py_release_gil_when_idle"); without it plugin background
+    // threads starve whenever the app is idle -- see TfmMain.AppOnIdle.
+    PyReleaseGILWhenIdle: boolean;
     //LogDebug: boolean;
     LogConsole: boolean;
     LogConsoleDetailedStartupTime: boolean;
@@ -2349,6 +2353,7 @@ begin
 
     LogPluginIniting:= true;
     LogSessions:= true;
+    PyReleaseGILWhenIdle:= true;
     //LogDebug:= false;
     LogConsole:= false;
     LogConsoleDetailedStartupTime:= false;

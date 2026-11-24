@@ -33,6 +33,8 @@ type
     FInited: boolean;
     FEngine: TPythonEngine;
     FRunning: boolean;
+    FRunningDepth: integer;
+    FSavedThreadState: PPyThreadState;
     FLastCommandModule: string;
     FLastCommandMethod: string;
     FLastCommandParam: string;
@@ -45,6 +47,8 @@ type
     GlobalsMain: PPyObject;
     GlobalsCud: PPyObject;
     procedure MaskFPU(AValue: boolean);
+    procedure BeginRunning;
+    procedure EndRunning;
     procedure TimeTrackBegin(var tick: QWord);
     procedure TimeTrackEnd(const AModule: string; var tick: QWord);
     procedure InitModuleMain;
@@ -59,6 +63,18 @@ type
     destructor Destroy; override;
 
     procedure Initialize;
+    // GIL policy for the UI thread's idle wait: the engine initializes
+    // Python on the main thread and never releases the GIL when the
+    // thread returns to the OS message loop, so every plugin background
+    // thread (threading.Thread, ThreadPoolExecutor) starves while the
+    // app is idle -- it can take the GIL only during the microseconds
+    // the main thread runs a timer callback. ReleaseGILForIdleWait /
+    // ReacquireGILAfterIdleWait let TfmMain hand the interpreter lock
+    // to plugin threads for the whole time the main loop has nothing
+    // to do (see TfmMain.AppOnIdle in formmain.pas).
+    function CanReleaseGILForIdle: boolean;
+    procedure ReleaseGILForIdleWait;
+    procedure ReacquireGILAfterIdleWait;
     property Inited: boolean read FInited;
     property Engine: TPythonEngine read FEngine;
     property IsRunning: boolean read FRunning;
@@ -135,6 +151,49 @@ begin
   FInited:= PythonOK;
   if FInited then
     FEngine:= GetPythonEngine;
+end;
+
+procedure TAppPython.BeginRunning;
+begin
+  Inc(FRunningDepth);
+  FRunning:= true;
+end;
+
+procedure TAppPython.EndRunning;
+begin
+  if FRunningDepth>0 then
+    Dec(FRunningDepth);
+  FRunning:= FRunningDepth>0;
+end;
+
+function TAppPython.CanReleaseGILForIdle: boolean;
+begin
+  // Safe to drop the GIL only when NO Python call is active on the main
+  // thread: a nested message pump opened from inside a plugin/console
+  // callback (dialogs, menus) could then dispatch handlers that call the
+  // C API with no thread state -- a crash. FRunningDepth (not the bare
+  // boolean) makes the check correct for nested calls like Exec->Eval.
+  Result:= FInited and (FRunningDepth=0) and (FSavedThreadState=nil);
+end;
+
+procedure TAppPython.ReleaseGILForIdleWait;
+begin
+  if not CanReleaseGILForIdle then exit;
+  if not Assigned(FEngine.PyEval_SaveThread) then exit;
+  // Drop the interpreter lock for as long as the UI thread waits for OS
+  // messages: plugin background threads starve otherwise, because the
+  // engine's main thread keeps the GIL whenever it is not executing
+  // Python bytecode (Py_Initialize acquires it; nothing ever releases it
+  // when the thread goes back to the message loop).
+  FSavedThreadState:= FEngine.PyEval_SaveThread();
+end;
+
+procedure TAppPython.ReacquireGILAfterIdleWait;
+begin
+  if FSavedThreadState=nil then exit;
+  if Assigned(FEngine.PyEval_RestoreThread) then
+    FEngine.PyEval_RestoreThread(FSavedThreadState);
+  FSavedThreadState:= nil;
 end;
 
 procedure TAppPython.ValueToRecord(Obj: PPyObject; out R: TAppPyEventResult);
@@ -239,38 +298,49 @@ var
 begin
   Result:= nil;
   if not FInited then exit;
-  InitModuleMain;
+  //BeginRunning: Eval runs ARBITRARY code (the Python console), which can
+  //pump messages from dialogs -- the idle GIL release must not fire then.
+  BeginRunning;
+  try
+    InitModuleMain;
 
-  if UseFileMode then
-    Mode:= file_input
-  else
-    Mode:= eval_input;
+    if UseFileMode then
+      Mode:= file_input
+    else
+      Mode:= eval_input;
 
-  with FEngine do
-  begin
-    Traceback.Clear;
-    CheckError(False);
+    with FEngine do
+    begin
+      Traceback.Clear;
+      CheckError(False);
 
-    try
-      //PythonEngine used PChar(CleanString(Command)) - is it needed?
-      Result := PyRun_String(PChar(Command), Mode, GlobalsMain, GlobalsMain); //seems no need separate Locals
-      if Result = nil then
-        CheckError(False);
-      if PyErr_Occurred <> nil then
-        CheckError(False);
-    except
-      on E: Exception do
-        MsgLogConsole('ERROR: Exception in CudaText: '+E.Message);
+      try
+        //PythonEngine used PChar(CleanString(Command)) - is it needed?
+        Result := PyRun_String(PChar(Command), Mode, GlobalsMain, GlobalsMain); //seems no need separate Locals
+        if Result = nil then
+          CheckError(False);
+        if PyErr_Occurred <> nil then
+          CheckError(False);
+      except
+        on E: Exception do
+          MsgLogConsole('ERROR: Exception in CudaText: '+E.Message);
+      end;
     end;
+  finally
+    EndRunning;
   end;
 end;
 
 procedure TAppPython.Exec(const Command: string);
 begin
   if not FInited then exit;
-  with FEngine do
-    Py_XDECREF(Eval(Command, true));
-    //UseFileMode=True to allow running several statements with ";"
+  BeginRunning;
+  try
+    with FEngine do
+      Py_XDECREF(Eval(Command, true)); //UseFileMode=True to allow running several statements with ";"
+  finally
+    EndRunning;
+  end;
 end;
 
 function TAppPython.MethodEvalObjects(const AObject, AFunc: string;
@@ -376,7 +446,7 @@ begin
   if not FInited then exit(false);
   InitModuleMain;
 
-  FRunning:= true;
+  BeginRunning;
   tick:= 0;
   TimeTrackBegin(tick);
 
@@ -420,7 +490,7 @@ begin
     end;
   finally
     TimeTrackEnd(AModule, tick);
-    FRunning:= false;
+    EndRunning;
   end;
 end;
 
@@ -502,7 +572,7 @@ begin
   if EditorParserExceptionMessage<>'' then exit; //avoid on_close API event if parser exception occured
   InitModuleMain;
 
-  FRunning:= true;
+  BeginRunning;
   tick:= 0;
   TimeTrackBegin(tick);
 
@@ -535,10 +605,9 @@ begin
       MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, ACmd, E.Message]));
   end;
 
-  FRunning:= false;
+  EndRunning;
   TimeTrackEnd(AModule, tick);
 end;
-
 
 function TAppPython.ImportModuleCached(const AModule: string): PPyObject;
 var
@@ -570,49 +639,54 @@ var
 begin
   Result:=nil;
   if not FInited then exit;
-  with FEngine do
-  begin
-    Module:=ImportModuleCached(AModule);
-    if Assigned(Module) then
-    try
-      ModuleDic:=PyModule_GetDict(Module);
-      if Assigned(ModuleDic) then
-      begin
-        Func:=PyDict_GetItemString(ModuleDic,PChar(AFunc));
-        if Assigned(Func) then
+  BeginRunning;
+  try
+    with FEngine do
+    begin
+      Module:=ImportModuleCached(AModule);
+      if Assigned(Module) then
+      try
+        ModuleDic:=PyModule_GetDict(Module);
+        if Assigned(ModuleDic) then
         begin
-          UnnamedCount:=Length(AParams)-Length(AParamNames);
-          Params:=PyTuple_New(UnnamedCount);
-          if Assigned(Params) then
-            try
-              ParamsDic:=PyDict_New();
-              if Assigned(ParamsDic) then
-                try
+          Func:=PyDict_GetItemString(ModuleDic,PChar(AFunc));
+          if Assigned(Func) then
+          begin
+            UnnamedCount:=Length(AParams)-Length(AParamNames);
+            Params:=PyTuple_New(UnnamedCount);
+            if Assigned(Params) then
+              try
+                ParamsDic:=PyDict_New();
+                if Assigned(ParamsDic) then
                   try
-                    for i:=0 to UnnamedCount-1 do
-                      if PyTuple_SetItem(Params,i,AParams[i])<>0 then
-                        RaiseError;
-                    for i:=0 to Length(AParamNames)-1 do
-                      if PyDict_SetItemString(ParamsDic,PChar(AParamNames[i]),AParams[UnnamedCount+i])<>0 then
-                        RaiseError;
-                    MaskFPU(true);
-                    Result:=PyObject_Call(Func,Params,ParamsDic);
-                    if PyErr_Occurred <> nil then
-                      CheckError(False);
-                  except
-                    on E: Exception do
-                      MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, AFunc, E.Message]));
+                    try
+                      for i:=0 to UnnamedCount-1 do
+                        if PyTuple_SetItem(Params,i,AParams[i])<>0 then
+                          RaiseError;
+                      for i:=0 to Length(AParamNames)-1 do
+                        if PyDict_SetItemString(ParamsDic,PChar(AParamNames[i]),AParams[UnnamedCount+i])<>0 then
+                          RaiseError;
+                      MaskFPU(true);
+                      Result:=PyObject_Call(Func,Params,ParamsDic);
+                      if PyErr_Occurred <> nil then
+                        CheckError(False);
+                    except
+                      on E: Exception do
+                        MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, AFunc, E.Message]));
+                    end;
+                  finally
+                    Py_DECREF(ParamsDic);
                   end;
-                finally
-                  Py_DECREF(ParamsDic);
-                end;
-            finally
-              Py_DECREF(Params);
-            end;
+              finally
+                Py_DECREF(Params);
+              end;
+          end;
         end;
+      finally
       end;
-    finally
     end;
+  finally
+    EndRunning;
   end;
 end;
 
@@ -624,39 +698,44 @@ var
 begin
   Result:=nil;
   if not FInited then exit;
-  with FEngine do
-  begin
-    Module:=ImportModuleCached(AModule);
-    if Assigned(Module) then
-    try
-      ModuleDic:=PyModule_GetDict(Module);
-      if Assigned(ModuleDic) then
-      begin
-        Func:=PyDict_GetItemString(ModuleDic,PChar(AFunc));
-        if Assigned(Func) then
+  BeginRunning;
+  try
+    with FEngine do
+    begin
+      Module:=ImportModuleCached(AModule);
+      if Assigned(Module) then
+      try
+        ModuleDic:=PyModule_GetDict(Module);
+        if Assigned(ModuleDic) then
         begin
-          Params:=PyTuple_New(Length(AParams));
-          if Assigned(Params) then
-          try
+          Func:=PyDict_GetItemString(ModuleDic,PChar(AFunc));
+          if Assigned(Func) then
+          begin
+            Params:=PyTuple_New(Length(AParams));
+            if Assigned(Params) then
             try
-              for i:=0 to Length(AParams)-1 do
-                if PyTuple_SetItem(Params,i,AParams[i])<>0 then
-                  RaiseError;
-              MaskFPU(true);
-              Result:=PyObject_Call(Func,Params,nil);
-              if PyErr_Occurred <> nil then
-                CheckError(False);
-            except
-              on E: Exception do
-                MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, AFunc, E.Message]));
+              try
+                for i:=0 to Length(AParams)-1 do
+                  if PyTuple_SetItem(Params,i,AParams[i])<>0 then
+                    RaiseError;
+                MaskFPU(true);
+                Result:=PyObject_Call(Func,Params,nil);
+                if PyErr_Occurred <> nil then
+                  CheckError(False);
+              except
+                on E: Exception do
+                  MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, AFunc, E.Message]));
+              end;
+            finally
+              Py_DECREF(Params);
             end;
-          finally
-            Py_DECREF(Params);
           end;
         end;
+      finally
       end;
-    finally
     end;
+  finally
+    EndRunning;
   end;
 end;
 
