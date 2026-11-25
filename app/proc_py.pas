@@ -32,8 +32,8 @@ type
   private
     FInited: boolean;
     FEngine: TPythonEngine;
-    FRunning: boolean;
-    FRunningDepth: integer;
+    FRunning: boolean; //STOCK semantics, set only by RunCommand/RunEvent
+    FRunningDepth: integer; //nesting depth of ALL Python entry points
     FSavedThreadState: PPyThreadState;
     FLastCommandModule: string;
     FLastCommandMethod: string;
@@ -77,6 +77,9 @@ type
     procedure ReacquireGILAfterIdleWait;
     property Inited: boolean read FInited;
     property Engine: TPythonEngine read FEngine;
+    // Stock semantics preserved: true only while RunCommand/RunEvent is
+    // on the stack (the ESC key handler reads it). The GIL guard uses
+    // FRunningDepth instead, see CanReleaseGILForIdle.
     property IsRunning: boolean read FRunning;
     property LastCommandModule: string read FLastCommandModule;
     property LastCommandMethod: string read FLastCommandMethod;
@@ -139,6 +142,13 @@ end;
 
 destructor TAppPython.Destroy;
 begin
+  // Safety net (TAppPython is freed in the unit's finalization): if the
+  // app is torn down between a ReleaseGILForIdleWait and its matching
+  // ReacquireGILAfterIdleWait -- only possible when AppOnIdle runs after
+  // the main form was destroyed, i.e. practically never -- restore the
+  // thread state before Python is finalized. Best-effort guard only.
+  if FSavedThreadState<>nil then
+    ReacquireGILAfterIdleWait;
   if Assigned(EventTimes) then
     FreeAndNil(EventTimes);
   FreeAndNil(LoadedModules);
@@ -156,23 +166,23 @@ end;
 procedure TAppPython.BeginRunning;
 begin
   Inc(FRunningDepth);
-  FRunning:= true;
 end;
 
 procedure TAppPython.EndRunning;
 begin
   if FRunningDepth>0 then
     Dec(FRunningDepth);
-  FRunning:= FRunningDepth>0;
 end;
 
 function TAppPython.CanReleaseGILForIdle: boolean;
 begin
   // Safe to drop the GIL only when NO Python call is active on the main
   // thread: a nested message pump opened from inside a plugin/console
-  // callback (dialogs, menus) could then dispatch handlers that call the
-  // C API with no thread state -- a crash. FRunningDepth (not the bare
-  // boolean) makes the check correct for nested calls like Exec->Eval.
+  // callback (dialogs, menus, app_idle's ProcessMessages) could dispatch
+  // handlers that call the C API while the GIL is away -- a crash. The
+  // DEPTH counter (not the bare stock FRunning, which RunCommand/RunEvent
+  // clear before their outer finally) makes the check correct for nested
+  // calls like Exec->Eval and for every other entry point.
   Result:= FInited and (FRunningDepth=0) and (FSavedThreadState=nil);
 end;
 
@@ -447,6 +457,7 @@ begin
   InitModuleMain;
 
   BeginRunning;
+  FRunning:= true; //stock flag: consumed by the ESC key handler only
   tick:= 0;
   TimeTrackBegin(tick);
 
@@ -490,6 +501,7 @@ begin
     end;
   finally
     TimeTrackEnd(AModule, tick);
+    FRunning:= false; //stock flag
     EndRunning;
   end;
 end;
@@ -573,6 +585,7 @@ begin
   InitModuleMain;
 
   BeginRunning;
+  FRunning:= true; //stock flag: consumed by the ESC key handler only
   tick:= 0;
   TimeTrackBegin(tick);
 
@@ -605,6 +618,7 @@ begin
       MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, ACmd, E.Message]));
   end;
 
+  FRunning:= false; //stock flag
   EndRunning;
   TimeTrackEnd(AModule, tick);
 end;

@@ -3848,6 +3848,11 @@ end;
 
 procedure TfmMain.FormDestroy(Sender: TObject);
 begin
+  //stop firing our idle GIL release during teardown (after StopAllTimers
+  //nothing needs it; AppPython's own destructor has a safety net anyway)
+  if Application.OnIdle = @AppOnIdle then
+    Application.OnIdle:= nil;
+
   CloseFormAutoCompletion;
 
   AppStopListTimers;
@@ -6649,6 +6654,12 @@ end;
 
 procedure TfmMain.AppOnIdle(Sender: TObject; var Done: Boolean);
 begin
+  // Done=true keeps stock LCL behavior after us: DoIdleActions, then the
+  // widgetset's AppWaitMessage (which on Windows returns immediately --
+  // our MsgWaitForMultipleObjects already waited with the GIL given up,
+  // and only returned because a message arrived; the other widgetsets do
+  // their normal wait after our short sleep). LCL's ProcessMessages never
+  // calls OnIdle, so app_idle's pump cannot re-enter here either.
   Done:= true;
   if not UiOps.PyReleaseGILWhenIdle then exit;
   if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
@@ -6664,12 +6675,12 @@ begin
   //
   // Windows: block here exactly like LCL's WaitMessage would, but with
   // the GIL released, waking the instant ANY message is queued -- input
-  // latency is unchanged, and the widgetset's own wait after us (Done
-  // stays true) returns immediately because a message is already there.
+  // latency is unchanged.
   //
   // Other widgetsets: no portable "wait for a message with the GIL
-  // released", so a short bounded sleep instead -- plugin timers (the
-  // differ's GIL heartbeat) keep waking the loop, and the lock is free
+  // released", so a short bounded sleep (the same plain Sleep the stock
+  // app already calls on every platform) -- plugin timers, e.g. the
+  // differ's GIL heartbeat, keep waking the loop, and the lock is free
   // for the sleep's duration.
   AppPython.ReleaseGILForIdleWait;
   try
