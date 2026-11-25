@@ -1770,6 +1770,13 @@
   //Show in console lines "Init: cuda_nnnn" about plugins initialization.
   "py_init_log": true,
 
+  //Release the Python GIL while the app waits for OS messages in the idle
+  //loop (the UI thread otherwise keeps the interpreter lock during the
+  //whole wait, so plugin background threads like folder-compare scans
+  //starve; see TfmMain.AppOnIdle). True fixes it; false restores the old
+  //lock behavior exactly.
+  "py_release_gil_when_idle": true,
+
   //Write console contents to file "settings/console.log".
   "log_console": false,
 
