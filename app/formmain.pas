@@ -566,6 +566,9 @@ type
     procedure TimerAppIdleTimer(Sender: TObject);
     procedure TimerCmdTimer(Sender: TObject);
     procedure TimerGILWakerTimer(Sender: TObject);
+    {$ifndef windows}
+    procedure EnsureGILWaker; //create/enable the waker per CURRENT option value (runtime reload-safe)
+    {$endif}
     procedure TimerMouseStopTimer(Sender: TObject);
     procedure TimerShowFloatingTimer(Sender: TObject);
     procedure TimerTooltipTimer(Sender: TObject);
@@ -579,6 +582,7 @@ type
     {$endif}
   private
     { private declarations }
+    FGILWakerFailed: boolean; //non-Windows: waker creation failed once (EOutOfResources) - don't retry every idle
     SaveDlg: TSaveDialog;
     ImageListTree: TImageList;
     PopupTab: TPopupMenu;
@@ -3317,25 +3321,13 @@ begin
   //the plugin-heartbeat guarantee, built into the host. It fires only while
   //the app is idle (it lives in the main form; cost is one glib/Qt/Cocoa
   //dispatch per 15 ms, well under 0.1% CPU).
-  if UiOps.PyReleaseGILWhenIdle then
-  try
-    //TTimer.UpdateTimer can raise EOutOfResources when the widgetset
-    //cannot create a native timer (documented LCL behavior; some
-    //widgetsets/platforms have limited timer slots). If that happens,
-    //fall back to the plain Sleep(10) handover without the waker: the
-    //convoy fix then only reaches its full duty cycle on platforms with
-    //other active timers (plugin polls, status timers), which is still
-    //far better than stock, and everything else (the GIL release itself,
-    //the depth counter, the safety nets) works unchanged.
-    TimerGILWaker:= TTimer.Create(Self);
-    TimerGILWaker.Name:= 'TimerGILWaker';
-    TimerGILWaker.Interval:= 15;
-    TimerGILWaker.OnTimer:= @TimerGILWakerTimer;
-    TimerGILWaker.Enabled:= true;
-  except
-    on EOutOfResources do
-      TimerGILWaker:= nil; //AppOnIdle checks Assigned
-  end;
+  //(AppPython.Inited check: with Python disabled there is no GIL to hand
+  //over, so no wakeups either.) Creation itself lives in EnsureGILWaker,
+  //which is also called lazily from AppOnIdle: the command
+  //"settings: reload/apply config" re-reads user.json at runtime, so the
+  //option may turn on after startup.
+  if (AppPython<>nil) and AppPython.Inited then
+    EnsureGILWaker;
   {$endif}
 
   if not AppManagerThread.Finished then
@@ -6701,16 +6693,29 @@ begin
   // widgetset's AppWaitMessage (which on Windows returns immediately --
   // our MsgWaitForMultipleObjects already waited with the GIL given up,
   // and only returned because a message arrived; the other widgetsets do
-  // their normal wait after our short sleep). LCL's ProcessMessages never
-  // calls OnIdle, so app_idle's pump cannot re-enter here either.
+  // their normal wait after our short sleep).
+  //
+  // Re-entry notes (verified against the LCL sources, TApplication.Idle /
+  // TCustomForm.ShowModal): OnIdle is NOT only called from the outer main
+  // loop. Application.ProcessMessages alone never calls Idle, true, but
+  // app_idle() (formmain_py_api.inc) calls Application.Idle(Flag) directly,
+  // and ShowModal's loop ends with Application.Idle(true) too -- both run
+  // with Python on the stack, which is exactly what the engine's DEPTH
+  // counter (AppPython.CanReleaseGILForIdle) guards: those re-entries
+  // simply skip the GIL release below.
   Done:= true;
+
+  {$ifndef windows}
+  //Sync the waker with the CURRENT option value: "settings: reload/apply
+  //config" re-reads user.json at runtime. Without this sync, enabling the
+  //option at runtime would be ineffective on non-Windows (no waker -> the
+  //loop sleeps inside AppWaitMessage with the GIL back in hand), and
+  //disabling it would leave a no-op 15 ms timer running forever.
+  EnsureGILWaker;
+  {$endif}
+
   if not UiOps.PyReleaseGILWhenIdle then exit;
   if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
-  {$ifndef windows}
-  //waker may be nil if its creation raised EOutOfResources (see
-  //DoOps_OnCreate): the Sleep(10) handover below still runs, just less
-  //often -- degraded mode, still strictly better than stock.
-  {$endif}
 
   // The whole point of this handler: the engine's main thread OWNS the
   // interpreter lock whenever it is not running Python bytecode (nothing
@@ -6721,15 +6726,23 @@ begin
   // (the "GIL convoy": one syscall per timer period, e.g. one directory
   // listing per ~200 ms). Drop the lock for the duration of the wait:
   //
-  // Windows: block here exactly like LCL's WaitMessage would, but with
-  // the GIL released, waking the instant ANY message is queued -- input
-  // latency is unchanged.
+  // Windows: block until ANY message is queued -- the same condition the
+  // stock wait (TWin32WidgetSet.AppWaitMessage, MsgWaitForMultipleObjects
+  // with QS_ALLINPUT) blocks on -- but with the GIL released, so input
+  // latency is unchanged. One caveat: LCL's own wait can additionally wake
+  // on LCL-registered wait handles / pipe-event handlers (with a 100 ms
+  // timeout); we cannot see those private handles, but LCL's wait runs
+  // right after us anyway and returns immediately, so such events stay
+  // serviced -- CudaText itself registers none of them.
   //
   // Other widgetsets (gtk2/gtk3/qt5/qt6/cocoa...): no portable "wait for
-  // a message with the GIL released" exists, so do a bounded Sleep(10)
-  // with the lock given up, then return; LCL's own AppWaitMessage does
-  // its normal blocking wait right after us with the lock back in hand.
-  // To keep that stock wait SHORT, DoOps_OnCreate also installs the no-op
+  // a message with the GIL released" exists, and LCL's AppWaitMessage on
+  // these platforms both WAITS AND DISPATCHES (gtk: g_main_context_iteration,
+  // Qt: processEvents(WaitForMoreEvents), Cocoa: nextEvent/sendEvent) --
+  // releasing the GIL around it would run Python event handlers without
+  // the lock: a crash. So instead: bounded Sleep(10) with the lock given
+  // up, then return, and LCL's own wait runs with the lock back in hand.
+  // To keep that stock wait short, EnsureGILWaker also installs the no-op
   // TimerGILWaker (15 ms) on these platforms: it wakes the LCL loop every
   // 15 ms, each wake runs Idle, and each Idle hands the lock over for the
   // Sleep(10) -- about a 66% GIL duty cycle for plugin background threads
@@ -6741,7 +6754,8 @@ begin
   //   waking the loop, handovers are even more frequent.
   // - Input latency: a key event arriving during our 10 ms sleep waits
   //   up to 10 ms to be pumped -- inside normal GUI jitter (a 60 Hz
-  //   frame is 16.7 ms); it is a real added delay, measured, small.
+  //   frame is 16.7 ms), but a real added delay (stock adds 0 ms while
+  //   starving plugin threads completely); deliberate tradeoff.
   // - CPU: measured 0.07-0.10% of one core for a 15 ms glib timeout
   //   (benchmark in the repo, waker_cpu_bench.c); it does keep the
   //   process out of the deepest idle states.
@@ -6767,8 +6781,55 @@ end;
 procedure TfmMain.TimerGILWakerTimer(Sender: TObject);
 begin
   //intentionally empty: the timer exists only to wake the LCL main loop
-  //(see DoOps_OnCreate); the GIL handover itself happens in AppOnIdle
+  //(see EnsureGILWaker); the GIL handover itself happens in AppOnIdle
 end;
+
+{$ifndef windows}
+procedure TfmMain.EnsureGILWaker;
+begin
+  //Create-on-demand + sync-with-option for the non-Windows waker timer.
+  //Called from DoOps_OnCreate (after InitPyEngine) and from AppOnIdle on
+  //every fire, so a runtime "settings: reload/apply config" that turns
+  //py_release_gil_when_idle on takes effect without a restart, and
+  //turning it off stops the pointless 15 ms wakeups. TTimer's Enabled
+  //setter early-exits when the value is unchanged, so the per-idle call
+  //cost is a boolean compare.
+  if FGILWakerFailed then
+  begin
+    //TTimer.UpdateTimer raised EOutOfResources once (the widgetset
+    //cannot create a native timer): don't retry on every idle tick.
+    //Degraded mode -- the Sleep(10) handover still runs whenever the
+    //loop wakes for other reasons (plugin polls, status timers),
+    //strictly better than stock; the GIL release, depth counter and
+    //safety nets work unchanged.
+    if TimerGILWaker<>nil then
+      TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
+    exit;
+  end;
+
+  if (TimerGILWaker=nil)
+    and UiOps.PyReleaseGILWhenIdle
+    and (AppPython<>nil) and AppPython.Inited then
+  try
+    //TTimer.UpdateTimer can raise EOutOfResources when the widgetset
+    //cannot create a native timer (documented LCL behavior; some
+    //widgetsets/platforms have limited timer slots). If that happens,
+    //fall back to the plain Sleep(10) handover without the waker and
+    //do not retry on every idle tick (see FGILWakerFailed above).
+    TimerGILWaker:= TTimer.Create(Self);
+    TimerGILWaker.Name:= 'TimerGILWaker';
+    TimerGILWaker.Interval:= 15;
+    TimerGILWaker.OnTimer:= @TimerGILWakerTimer;
+    TimerGILWaker.Enabled:= true;
+  except
+    on EOutOfResources do
+      FGILWakerFailed:= true; //degraded mode; do not retry (see above)
+  end;
+
+  if TimerGILWaker<>nil then
+    TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
+end;
+{$endif}
 
 procedure TfmMain.DisablePluginMenuItems(AddFindLibraryItem: boolean);
 {$ifndef windows}

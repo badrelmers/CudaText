@@ -177,12 +177,14 @@ end;
 function TAppPython.CanReleaseGILForIdle: boolean;
 begin
   // Safe to drop the GIL only when NO Python call is active on the main
-  // thread: a nested message pump opened from inside a plugin/console
-  // callback (dialogs, menus, app_idle's ProcessMessages) could dispatch
-  // handlers that call the C API while the GIL is away -- a crash. The
-  // DEPTH counter (not the bare stock FRunning, which RunCommand/RunEvent
-  // clear before their outer finally) makes the check correct for nested
-  // calls like Exec->Eval and for every other entry point.
+  // thread. OnIdle is NOT only reached from the outer main loop: it also
+  // fires when Python code pumps -- app_idle() calls Application.Idle(Flag)
+  // directly (formmain_py_api.inc), and every LCL modal dialog loop ends
+  // with Application.Idle(true) -- and such a nested idle could otherwise
+  // dispatch handlers that call the C API while the GIL is away: a crash.
+  // The DEPTH counter (not the bare stock FRunning, which RunCommand/
+  // RunEvent clear in their finally blocks) makes the check correct for
+  // nested calls like Exec->Eval and for every other entry point.
   Result:= FInited and (FRunningDepth=0) and (FSavedThreadState=nil);
 end;
 
@@ -360,41 +362,50 @@ var
   i: integer;
 begin
   Result:=nil;
-  with FEngine do
-  begin
-    CurrObject:=PyDict_GetItemString(GlobalsMain,PChar(AObject));
-    if Assigned(CurrObject) then
+  //PyObject_Call runs arbitrary plugin code; count as a Python entry point
+  //for the idle GIL guard. Current callers (RunCommand, MethodEvalEx) wrap
+  //too, but the depth counter makes nesting safe and this protects any
+  //future caller.
+  BeginRunning;
+  try
+    with FEngine do
     begin
-      Func:=PyObject_GetAttrString(CurrObject,PChar(AFunc));
-      if Func=nil then
-        RaiseError;
+      CurrObject:=PyDict_GetItemString(GlobalsMain,PChar(AObject));
+      if Assigned(CurrObject) then
+      begin
+        Func:=PyObject_GetAttrString(CurrObject,PChar(AFunc));
+        if Func=nil then
+          RaiseError;
 
-      try
-        Params:=PyTuple_New(Length(AParams));
-        if Assigned(Params) then
         try
-          for i:=0 to Length(AParams)-1 do
-            if PyTuple_SetItem(Params,i,AParams[i])<>0 then
-              RaiseError;
+          Params:=PyTuple_New(Length(AParams));
+          if Assigned(Params) then
+            try
+              for i:=0 to Length(AParams)-1 do
+                if PyTuple_SetItem(Params,i,AParams[i])<>0 then
+                  RaiseError;
 
-          try
-            MaskFPU(true);
-            Result:=PyObject_Call(Func,Params,nil);
-            if Result = nil then
-              CheckError(False);
-            if PyErr_Occurred <> nil then
-              CheckError(False);
-          except
-            on E: Exception do
-              MsgLogConsole(Format('ERROR: Exception in CudaText for %s: %s', [AFunc, E.Message]));
-          end;
+              try
+                MaskFPU(true);
+                Result:=PyObject_Call(Func,Params,nil);
+                if Result = nil then
+                  CheckError(False);
+                if PyErr_Occurred <> nil then
+                  CheckError(False);
+              except
+                on E: Exception do
+                  MsgLogConsole(Format('ERROR: Exception in CudaText for %s: %s', [AFunc, E.Message]));
+              end;
+            finally
+              Py_DECREF(Params);
+            end;
         finally
-          Py_DECREF(Params);
+          Py_DECREF(Func);
         end;
-      finally
-        Py_DECREF(Func);
       end;
     end;
+  finally
+    EndRunning;
   end;
 end;
 
@@ -412,33 +423,41 @@ procedure TAppPython.ImportCommand(const AObjectName, AModule: string);
 var
   ObjModule, ObjDict, ObjClass, ObjObject: PPyObject;
 begin
-  with FEngine do
-  begin
-    ObjModule:= ImportModuleCached(AModule);
-    if Assigned(ObjModule) then
+  //import + Command() constructor run arbitrary Python module code: count
+  //as a Python entry point for the idle GIL guard (callers wrap too; the
+  //depth counter makes nesting safe).
+  BeginRunning;
+  try
+    with FEngine do
     begin
-      ObjDict:= PyModule_GetDict(ObjModule);
-      if Assigned(ObjDict) then
+      ObjModule:= ImportModuleCached(AModule);
+      if Assigned(ObjModule) then
       begin
-        ObjClass:= PyDict_GetItemString(ObjDict, 'Command');
-        if Assigned(ObjClass) then
-        try
+        ObjDict:= PyModule_GetDict(ObjModule);
+        if Assigned(ObjDict) then
+        begin
+          ObjClass:= PyDict_GetItemString(ObjDict, 'Command');
+          if Assigned(ObjClass) then
           try
-            MaskFPU(true);
-            ObjObject:= PyObject_CallObject(ObjClass, nil);
-            if Assigned(ObjObject) then
-              PyDict_SetItemString(GlobalsMain, PChar(AObjectName), ObjObject);
-            if PyErr_Occurred <> nil then
-              CheckError(False);
-          except
-            on E: Exception do
-              MsgLogConsole(Format('ERROR: Exception in CudaText for importing %s: %s', [AModule, E.Message]));
+            try
+              MaskFPU(true);
+              ObjObject:= PyObject_CallObject(ObjClass, nil);
+              if Assigned(ObjObject) then
+                PyDict_SetItemString(GlobalsMain, PChar(AObjectName), ObjObject);
+              if PyErr_Occurred <> nil then
+                CheckError(False);
+            except
+              on E: Exception do
+                MsgLogConsole(Format('ERROR: Exception in CudaText for importing %s: %s', [AModule, E.Message]));
+            end;
+          finally
+            Py_DECREF(ObjClass);
           end;
-        finally
-          Py_DECREF(ObjClass);
         end;
       end;
     end;
+  finally
+    EndRunning;
   end;
 
   //old slow code:
@@ -454,12 +473,14 @@ var
   i: integer;
 begin
   if not FInited then exit(false);
-  InitModuleMain;
 
   BeginRunning;
   FRunning:= true; //stock flag: consumed by the ESC key handler only
   tick:= 0;
   TimeTrackBegin(tick);
+
+  InitModuleMain; //runs no user code (PyImport_AddModule); inside the guard
+  //for consistency with RunEvent
 
   FLastCommandModule:= AModule;
   FLastCommandMethod:= AMethod;
@@ -582,65 +603,81 @@ begin
 
   if not FInited then exit;
   if EditorParserExceptionMessage<>'' then exit; //avoid on_close API event if parser exception occured
-  InitModuleMain;
 
   BeginRunning;
   FRunning:= true; //stock flag: consumed by the ESC key handler only
   tick:= 0;
   TimeTrackBegin(tick);
 
+  InitModuleMain; //runs no user code (PyImport_AddModule); inside the guard
+  //for consistency with RunCommand
+
   ObjName:= NamePrefix+AModule;
 
   try
-    if not ALazy then
-    begin
-      if not IsLoadedLocal(ObjName) then
+    try
+      if not ALazy then
       begin
-        ImportCommand(ObjName, AModule);
-        LoadedLocals.Add(ObjName);
+        if not IsLoadedLocal(ObjName) then
+        begin
+          ImportCommand(ObjName, AModule);
+          LoadedLocals.Add(ObjName);
+        end;
+
+        InitParamsObj;
+        Result:= MethodEvalEx(ObjName, ACmd, ParamsObj);
+      end
+      else
+      //lazy event: run only if ObjName is already created
+      if IsLoadedLocal(ObjName) then
+      begin
+        InitParamsObj;
+        Result:= MethodEvalEx(ObjName, ACmd, ParamsObj);
       end;
 
-      InitParamsObj;
-      Result:= MethodEvalEx(ObjName, ACmd, ParamsObj);
-    end
-    else
-    //lazy event: run only if ObjName is already created
-    if IsLoadedLocal(ObjName) then
-    begin
-      InitParamsObj;
-      Result:= MethodEvalEx(ObjName, ACmd, ParamsObj);
+      if FEngine.PyErr_Occurred <> nil then
+        FEngine.CheckError(False);
+    except
+      on E: Exception do
+        MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, ACmd, E.Message]));
     end;
-
-    if FEngine.PyErr_Occurred <> nil then
-      FEngine.CheckError(False);
-  except
-    on E: Exception do
-      MsgLogConsole(Format('ERROR: Exception in CudaText for %s.%s: %s', [AModule, ACmd, E.Message]));
+  finally
+    //MUST be exception-proof: if EndRunning is skipped (an exception raised
+    //while handling another exception, or a non-Exception raise),
+    //FRunningDepth leaks at >0 and CanReleaseGILForIdle stays false forever
+    //-- the idle GIL release silently stops working for the rest of the
+    //session. RunCommand already has this shape; RunEvent now matches it.
+    TimeTrackEnd(AModule, tick);
+    FRunning:= false; //stock flag
+    EndRunning;
   end;
-
-  FRunning:= false; //stock flag
-  EndRunning;
-  TimeTrackEnd(AModule, tick);
 end;
 
 function TAppPython.ImportModuleCached(const AModule: string): PPyObject;
 var
   N: integer;
 begin
-  if LoadedModules.Find(AModule, N) then
-    Result:= PPyObject(LoadedModules.Objects[N])
-  else
-  begin
-    if UiOps.LogPluginIniting then
-      MsgLogConsole('Init: '+AModule);
+  //PyImport_ImportModule runs arbitrary module-level code: count as a
+  //Python entry point for the idle GIL guard.
+  BeginRunning;
+  try
+    if LoadedModules.Find(AModule, N) then
+      Result:= PPyObject(LoadedModules.Objects[N])
+    else
+    begin
+      if UiOps.LogPluginIniting then
+        MsgLogConsole('Init: '+AModule);
 
-    Result:= FEngine.PyImport_ImportModule(PChar(AModule));
+      Result:= FEngine.PyImport_ImportModule(PChar(AModule));
 
-    //handle import error (e.g. syntax errors)
-    if Result=nil then
-      FEngine.CheckError(False);
+      //handle import error (e.g. syntax errors)
+      if Result=nil then
+        FEngine.CheckError(False);
 
-    LoadedModules.AddObject(AModule, TObject(Result))
+      LoadedModules.AddObject(AModule, TObject(Result));
+    end;
+  finally
+    EndRunning;
   end;
 end;
 
