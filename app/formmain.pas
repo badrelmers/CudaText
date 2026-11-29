@@ -3882,8 +3882,8 @@ begin
   if Application.OnIdle = @AppOnIdle then
     Application.OnIdle:= nil;
   {$ifndef windows}
-  //waker timer is owned by Self (FreeAndNil by the form stream); disable now
-  //so it stops firing during teardown
+  //stop the waker during teardown; the TTimer object itself is freed later
+  //by its component owner (Self) in the inherited TComponent.Destroy
   if TimerGILWaker<>nil then
     TimerGILWaker.Enabled:= false;
   {$endif}
@@ -6702,7 +6702,10 @@ begin
   // and ShowModal's loop ends with Application.Idle(true) too -- both run
   // with Python on the stack, which is exactly what the engine's DEPTH
   // counter (AppPython.CanReleaseGILForIdle) guards: those re-entries
-  // simply skip the GIL release below.
+  // simply skip the GIL release below. Idle(False) callers (win32
+  // WM_ENTERIDLE inside modal menus, gtk3 menus) run this too; there the
+  // GIL-less wait is harmless (any message wakes it) and the lock handover
+  // is the same benefit as in the main loop.
   Done:= true;
 
   {$ifndef windows}
@@ -6729,11 +6732,22 @@ begin
   // Windows: block until ANY message is queued -- the same condition the
   // stock wait (TWin32WidgetSet.AppWaitMessage, MsgWaitForMultipleObjects
   // with QS_ALLINPUT) blocks on -- but with the GIL released, so input
-  // latency is unchanged. One caveat: LCL's own wait can additionally wake
-  // on LCL-registered wait handles / pipe-event handlers (with a 100 ms
-  // timeout); we cannot see those private handles, but LCL's wait runs
-  // right after us anyway and returns immediately, so such events stay
-  // serviced -- CudaText itself registers none of them.
+  // latency is unchanged. Three deliberate details, all interlocked:
+  // - Capped at 1000 ms: Windows marks input our wait returned for as
+  //   "seen", and a second wait does not return for seen input -- without
+  //   the cap, LCL's own INFINITE AppWaitMessage (running right after us)
+  //   would not return for it, stalling the just-arrived message until
+  //   ANOTHER message arrived; the cap bounds that and everything behind
+  //   us (TIdleTimer arming, UpdateActions, RedrawMenus) to one second.
+  // - WakeMainThread(nil) after EVERY return: posts a WM_NULL to the app,
+  //   so LCL's wait returns immediately and the message our wait already
+  //   saw gets dispatched now, not after the next unrelated message.
+  // - LCL's own wait can additionally wake on LCL-registered wait handles
+  //   (e.g. the second-instance event of ui_one_instance) / pipe-event
+  //   handlers (100 ms timeout); we cannot see those private handles, so
+  //   such events now wait for the 1 s cap instead of being instant --
+  //   acceptable for the second-instance handover, the only one CudaText
+  //   registers.
   //
   // Other widgetsets (gtk2/gtk3/qt5/qt6/cocoa...): no portable "wait for
   // a message with the GIL released" exists, and LCL's AppWaitMessage on
@@ -6756,9 +6770,8 @@ begin
   //   up to 10 ms to be pumped -- inside normal GUI jitter (a 60 Hz
   //   frame is 16.7 ms), but a real added delay (stock adds 0 ms while
   //   starving plugin threads completely); deliberate tradeoff.
-  // - CPU: measured 0.07-0.10% of one core for a 15 ms glib timeout
-  //   (benchmark in the repo, waker_cpu_bench.c); it does keep the
-  //   process out of the deepest idle states.
+  // - CPU: small but nonzero (one native timeout dispatch per 15 ms);
+  //   it does keep the process out of the deepest idle states.
   // A per-widgetset "release around the native blocking wait" would be
   // the full equivalent (glib poll-func chaining, Qt aboutToBlock/
   // awake, Cocoa run-loop observers), but those hooks are NOT exposed
@@ -6768,8 +6781,12 @@ begin
   AppPython.ReleaseGILForIdleWait;
   try
     {$ifdef windows}
-    if Windows.MsgWaitForMultipleObjects(0, nil, false, INFINITE, QS_ALLINPUT)=WAIT_FAILED then
+    if Windows.MsgWaitForMultipleObjects(0, nil, false, 1000, QS_ALLINPUT)=WAIT_FAILED then
       Sleep(1);
+    //Wake the LCL loop so its own INFINITE wait does not sit on input we
+    //already "saw" (see the comment above); win32 WakeMainThread posts
+    //WM_NULL to the app window. Harmless on a timeout wake as well.
+    WakeMainThread(nil);
     {$else}
     Sleep(10);
     {$endif}
@@ -6795,17 +6812,12 @@ begin
   //setter early-exits when the value is unchanged, so the per-idle call
   //cost is a boolean compare.
   if FGILWakerFailed then
-  begin
-    //TTimer.UpdateTimer raised EOutOfResources once (the widgetset
-    //cannot create a native timer): don't retry on every idle tick.
-    //Degraded mode -- the Sleep(10) handover still runs whenever the
-    //loop wakes for other reasons (plugin polls, status timers),
-    //strictly better than stock; the GIL release, depth counter and
-    //safety nets work unchanged.
-    if TimerGILWaker<>nil then
-      TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
-    exit;
-  end;
+    exit; //native timer creation failed once and cannot recover: the
+    //half-created TTimer can never fire, so never touch it again --
+    //re-enabling it (option toggle) would re-raise EOutOfResources from
+    //UpdateTimer, uncaught, right here inside OnIdle. Degraded mode: the
+    //Sleep(10) handover still runs whenever the loop wakes for other
+    //reasons (plugin polls, status timers), strictly better than stock.
 
   if (TimerGILWaker=nil)
     and UiOps.PyReleaseGILWhenIdle

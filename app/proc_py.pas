@@ -142,13 +142,11 @@ end;
 
 destructor TAppPython.Destroy;
 begin
-  // Safety net (TAppPython is freed in the unit's finalization): if the
-  // app is torn down between a ReleaseGILForIdleWait and its matching
-  // ReacquireGILAfterIdleWait -- only possible when AppOnIdle runs after
-  // the main form was destroyed, i.e. practically never -- restore the
-  // thread state before Python is finalized. Best-effort guard only.
-  if FSavedThreadState<>nil then
-    ReacquireGILAfterIdleWait;
+  //No reacquire here on purpose: OnIdle is unhooked as the FIRST statement
+  //of TfmMain.FormDestroy, so no release window can be open when the form
+  //is destroyed -- and by the time this destructor runs (unit finalization),
+  //the form-owned TPythonEngine is already freed, so touching FEngine here
+  //would be a dangling dereference, worse than the nothing we do instead.
   if Assigned(EventTimes) then
     FreeAndNil(EventTimes);
   FreeAndNil(LoadedModules);
@@ -165,6 +163,12 @@ end;
 
 procedure TAppPython.BeginRunning;
 begin
+  //Defensive: if some future caller reaches a Python entry point while the
+  //idle release window is open (GIL away), restore it first -- calling the
+  //C API without the lock crashes. Shipped code never gets here: the idle
+  //wait itself dispatches nothing, so no handler can run inside it.
+  if (FRunningDepth=0) and (FSavedThreadState<>nil) then
+    ReacquireGILAfterIdleWait;
   Inc(FRunningDepth);
 end;
 
@@ -479,9 +483,6 @@ begin
   tick:= 0;
   TimeTrackBegin(tick);
 
-  InitModuleMain; //runs no user code (PyImport_AddModule); inside the guard
-  //for consistency with RunEvent
-
   FLastCommandModule:= AModule;
   FLastCommandMethod:= AMethod;
   FLastCommandParam:= '';
@@ -492,6 +493,11 @@ begin
   ObjName:= NamePrefix+AModule;
 
   try
+    //runs no user code (PyImport_AddModule) but can raise EPythonError,
+    //so it must live inside the guard: outside it, that raise leaked the
+    //depth counter and the stock FRunning flag for the whole session
+    InitModuleMain;
+
     try
       if not IsLoadedLocal(ObjName) then
       begin
@@ -609,12 +615,13 @@ begin
   tick:= 0;
   TimeTrackBegin(tick);
 
-  InitModuleMain; //runs no user code (PyImport_AddModule); inside the guard
-  //for consistency with RunCommand
-
   ObjName:= NamePrefix+AModule;
 
   try
+    //runs no user code (PyImport_AddModule) but can raise EPythonError,
+    //so it must live inside the guard (see RunCommand)
+    InitModuleMain;
+
     try
       if not ALazy then
       begin

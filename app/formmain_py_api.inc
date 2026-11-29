@@ -72,6 +72,15 @@ begin
   if Msg=0 then exit(0);
   Sep.GetItemInt(Param1, 0);
   Sep.GetItemInt(Param2, 0);
+  //SendMessage blocks until the main thread dispatches it. When called
+  //from a Python worker thread WITH the GIL held (the normal state there)
+  //while the idle GIL release has the main thread waiting GIL-less, the
+  //two threads wait on each other forever: a deadlock. Stock hid this by
+  //never releasing the GIL at all. Warn loudly; the plugin must move such
+  //calls to the main thread (timer/command callbacks).
+  if (MainThreadID<>TThread.CurrentThread.ThreadID)
+    and UiOps.PyReleaseGILWhenIdle then
+    MsgLogConsole('ERROR: app_proc(APP_PROC_SEND_MESSAGE) called from a worker thread while py_release_gil_when_idle is on: this can deadlock; use it on the main thread only');
   Result:= SendMessage(HWND(H), Cardinal(Msg), Param1, Param2);
 end;
 
@@ -5740,6 +5749,10 @@ begin
 
         APP_PROC_EXEC_PYTHON:
           begin
+            //Main-thread-only in effect (like the rest of the plugin API):
+            //from a worker thread it would also race the FRunningDepth
+            //counter of the idle GIL guard (worst case: a skipped
+            //handover, no deadlock).
             AppPython.Exec(Str);
             Result:= ReturnNone;
           end;
