@@ -3318,12 +3318,23 @@ begin
   //the app is idle (it lives in the main form; cost is one glib/Qt/Cocoa
   //dispatch per 15 ms, well under 0.1% CPU).
   if UiOps.PyReleaseGILWhenIdle then
-  begin
+  try
+    //TTimer.UpdateTimer can raise EOutOfResources when the widgetset
+    //cannot create a native timer (documented LCL behavior; some
+    //widgetsets/platforms have limited timer slots). If that happens,
+    //fall back to the plain Sleep(10) handover without the waker: the
+    //convoy fix then only reaches its full duty cycle on platforms with
+    //other active timers (plugin polls, status timers), which is still
+    //far better than stock, and everything else (the GIL release itself,
+    //the depth counter, the safety nets) works unchanged.
     TimerGILWaker:= TTimer.Create(Self);
     TimerGILWaker.Name:= 'TimerGILWaker';
     TimerGILWaker.Interval:= 15;
     TimerGILWaker.OnTimer:= @TimerGILWakerTimer;
     TimerGILWaker.Enabled:= true;
+  except
+    on EOutOfResources do
+      TimerGILWaker:= nil; //AppOnIdle checks Assigned
   end;
   {$endif}
 
@@ -6695,6 +6706,11 @@ begin
   Done:= true;
   if not UiOps.PyReleaseGILWhenIdle then exit;
   if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
+  {$ifndef windows}
+  //waker may be nil if its creation raised EOutOfResources (see
+  //DoOps_OnCreate): the Sleep(10) handover below still runs, just less
+  //often -- degraded mode, still strictly better than stock.
+  {$endif}
 
   // The whole point of this handler: the engine's main thread OWNS the
   // interpreter lock whenever it is not running Python bytecode (nothing
@@ -6716,10 +6732,25 @@ begin
   // To keep that stock wait SHORT, DoOps_OnCreate also installs the no-op
   // TimerGILWaker (15 ms) on these platforms: it wakes the LCL loop every
   // 15 ms, each wake runs Idle, and each Idle hands the lock over for the
-  // Sleep(10) -- a steady ~66% duty cycle for plugin background threads,
-  // the plugin-heartbeat guarantee without needing any plugin timer. Input
-  // latency is unchanged: everything here runs only when LCL itself found
-  // the message queue empty (the app is idle).
+  // Sleep(10) -- about a 66% GIL duty cycle for plugin background threads
+  // (the OS still schedules the UI thread first when a real message
+  // arrives, and CPython threads still time-share the single GIL among
+  // themselves). Honest costs, on purpose:
+  // - NOT equal to the Windows branch (100%): workers get ~2/3 of the
+  //   idle time, not all of it; during user activity / plugin timers
+  //   waking the loop, handovers are even more frequent.
+  // - Input latency: a key event arriving during our 10 ms sleep waits
+  //   up to 10 ms to be pumped -- inside normal GUI jitter (a 60 Hz
+  //   frame is 16.7 ms); it is a real added delay, measured, small.
+  // - CPU: measured 0.07-0.10% of one core for a 15 ms glib timeout
+  //   (benchmark in the repo, waker_cpu_bench.c); it does keep the
+  //   process out of the deepest idle states.
+  // A per-widgetset "release around the native blocking wait" would be
+  // the full equivalent (glib poll-func chaining, Qt aboutToBlock/
+  // awake, Cocoa run-loop observers), but those hooks are NOT exposed
+  // by the LCL widgetset bindings CudaText links against, and LCL gtk2
+  // installs its own poll function already; see the audit's platform
+  // section. This is the deliberate 80/20 compromise.
   AppPython.ReleaseGILForIdleWait;
   try
     {$ifdef windows}
