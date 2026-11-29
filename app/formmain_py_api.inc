@@ -82,7 +82,7 @@ begin
   if (MainThreadID<>GetCurrentThreadId)
     and UiOps.PyReleaseGILWhenIdle then
   begin
-    MsgLogConsole('ERROR: app_proc(APP_PROC_SEND_MESSAGE) called from a worker thread while py_release_gil_when_idle is on: would deadlock, call refused; use it on the main thread only');
+    MsgLogConsole('ERROR: app_proc(APP_PROC_SEND_MESSAGE) called from a worker thread while py_release_gil_when_idle is on: the worker can sit on the interpreter lock while the main thread waits for this very send -- a deadlock; call refused, use it on the main thread only');
     exit(0);
   end;
   Result:= SendMessage(HWND(H), Cardinal(Msg), Param1, Param2);

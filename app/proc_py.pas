@@ -177,8 +177,13 @@ begin
   if GetCurrentThreadId<>MainThreadID then exit;
   //If a main-thread caller ever arrives while the idle release window is
   //open (GIL away), restore it first -- calling the C API without the lock
-  //crashes. Shipped code never gets here: the idle wait itself dispatches
-  //nothing, so no handler can run inside it.
+  //crashes. Nearly unreachable in practice, but on Windows it is a real
+  //path: the idle wait (MsgWaitForMultipleObjects, QS_ALLINPUT) can WAKE
+  //for a SENT message; it never DISPATCHES anything itself (MsgWait only
+  //signals; the message is delivered by GetMessage inside AppProcessMessages,
+  //which runs after the reacquire in the finally), yet any handler reached
+  //through other roads while the lock is away lands here. This backstop
+  //is exactly what makes that wake path safe.
   if (FRunningDepth=0) and (FSavedThreadState<>nil) then
     ReacquireGILAfterIdleWait;
   Inc(FRunningDepth);
@@ -220,17 +225,25 @@ begin
   //lock only while plugin background threads actually exist, so users with
   //no threaded plugins pay zero wakeups, zero latency and zero battery.
   //Cached between polls for up to cPollInterval: a thread that just
-  //started may wait one interval before the handover begins -- a fine
+  //started may wait one interval PLUS one deep-idle wake (TimerAppIdle
+  //~1 s) before the handover begins -- about 1-2 s worst case, a fine
   //trade for not running this on every idle tick.
   if FInited and (GetTickCount64-FLastThreadPollTs>cPollInterval) then
   begin
     FLastThreadPollTs:= GetTickCount64;
+    //_thread._count(), NOT threading.active_count(): active_count counts
+    //threading.Thread objects only, so raw _thread.start_new_thread()
+    //threads were invisible -- the gate never opened, the GIL was never
+    //released, stock starvation "like there is no fix". _count is
+    //CPython's thread-state counter: it sees BOTH kinds (verified live:
+    //Thread alive -> 2, raw thread alive -> 1, all dead -> 0; the main
+    //thread is not counted, so >0 means "some non-main thread").
     //ValueToRecord CONSUMES its argument (its own finally decrefs it) --
     //the stock MethodEvalEx caller relies on exactly that contract. Do not
     //add a second Py_XDECREF around it: one surplus release per poll would
     //slowly corrupt the True/False singleton on CPython <=3.11 where the
     //bools are mortal (on 3.12+ they are immortal and the bug is silent).
-    ValueToRecord(Eval('__import__("threading").active_count()>1'), R);
+    ValueToRecord(Eval('__import__("_thread")._count()>0'), R);
     FAnyPythonThreadsCached:= R.Val=TAppPyEventValue.True;
   end;
   Result:= FInited and FAnyPythonThreadsCached;

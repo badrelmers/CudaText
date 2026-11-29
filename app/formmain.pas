@@ -6875,6 +6875,21 @@ begin
     on EOutOfResources do
       FGILWakerFailed:= true; //degraded mode; do not retry (see above)
   end;
+
+  //Re-arm after a gate-off period: the creation block above runs only
+  //once per session, but the gate at the top DISABLES the waker when
+  //the last plugin thread exits -- a later thread burst must turn it
+  //back on, or every cycle after the first silently degrades to the
+  //~1% stock starvation the waker exists to remove (the "compare,
+  //finish, compare again later" pattern). Same EOutOfResources
+  //containment as everywhere: enabling goes through UpdateTimer too.
+  if (TimerGILWaker<>nil) and (not TimerGILWaker.Enabled) then
+    try
+      TimerGILWaker.Enabled:= true;
+    except
+      on EOutOfResources do
+        FGILWakerFailed:= true;
+    end;
 end;
 {$endif}
 
