@@ -35,6 +35,8 @@ type
     FRunning: boolean; //STOCK semantics, set only by RunCommand/RunEvent
     FRunningDepth: integer; //nesting depth of ALL Python entry points
     FSavedThreadState: PPyThreadState;
+    FAnyPythonThreadsCached: boolean; //threading.active_count()>1, see AnyPythonThreads
+    FLastThreadPollTs: QWord; //last AnyPythonThreads poll tick
     FLastCommandModule: string;
     FLastCommandMethod: string;
     FLastCommandParam: string;
@@ -73,6 +75,7 @@ type
     // to plugin threads for the whole time the main loop has nothing
     // to do (see TfmMain.AppOnIdle in formmain.pas).
     function CanReleaseGILForIdle: boolean;
+    function AnyPythonThreads: boolean; //threading.active_count()>1, ~1 Hz poll
     procedure ReleaseGILForIdleWait;
     procedure ReacquireGILAfterIdleWait;
     property Inited: boolean read FInited;
@@ -163,10 +166,19 @@ end;
 
 procedure TAppPython.BeginRunning;
 begin
-  //Defensive: if some future caller reaches a Python entry point while the
-  //idle release window is open (GIL away), restore it first -- calling the
-  //C API without the lock crashes. Shipped code never gets here: the idle
-  //wait itself dispatches nothing, so no handler can run inside it.
+  //Python is single-threaded here (the engine is initialized on and owned
+  //by the main thread): any non-main caller must be a plugin worker thread
+  //that called a Pascal API firing a synchronous Python event (e.g.
+  //ed.set_caret -> on_caret; the ~32 DoPyEvent call sites have no thread
+  //marshalling). Off-main we must do NOTHING: touching the interpreter from
+  //a thread that does not hold the GIL crashes, and the depth counter is
+  //main-thread state. Stock had the same single-thread contract, only
+  //undocumented; this makes it explicit and cheap to check.
+  if GetCurrentThreadId<>MainThreadID then exit;
+  //If a main-thread caller ever arrives while the idle release window is
+  //open (GIL away), restore it first -- calling the C API without the lock
+  //crashes. Shipped code never gets here: the idle wait itself dispatches
+  //nothing, so no handler can run inside it.
   if (FRunningDepth=0) and (FSavedThreadState<>nil) then
     ReacquireGILAfterIdleWait;
   Inc(FRunningDepth);
@@ -174,6 +186,7 @@ end;
 
 procedure TAppPython.EndRunning;
 begin
+  if GetCurrentThreadId<>MainThreadID then exit; //see BeginRunning
   if FRunningDepth>0 then
     Dec(FRunningDepth);
 end;
@@ -189,7 +202,40 @@ begin
   // The DEPTH counter (not the bare stock FRunning, which RunCommand/
   // RunEvent clear in their finally blocks) makes the check correct for
   // nested calls like Exec->Eval and for every other entry point.
-  Result:= FInited and (FRunningDepth=0) and (FSavedThreadState=nil);
+  // Main-thread only: Idle itself always runs there, and a worker calling
+  // this (e.g. app_idle from a thread) must never trigger a release of a
+  // lock that thread does not own.
+  Result:= FInited
+    and (GetCurrentThreadId=MainThreadID)
+    and (FRunningDepth=0) and (FSavedThreadState=nil);
+end;
+
+function TAppPython.AnyPythonThreads: boolean;
+const
+  cPollInterval = 1000; //ms; the poll is a Python call, keep it rare
+var
+  R: TAppPyEventResult;
+  Obj: PPyObject;
+begin
+  //Gate for the idle GIL release (and the non-Windows waker): release the
+  //lock only while plugin background threads actually exist, so users with
+  //no threaded plugins pay zero wakeups, zero latency and zero battery.
+  //Cached between polls for up to cPollInterval: a thread that just
+  //started may wait one interval before the handover begins -- a fine
+  //trade for not running this on every idle tick.
+  if FInited and (GetTickCount64-FLastThreadPollTs>cPollInterval) then
+  begin
+    FLastThreadPollTs:= GetTickCount64;
+    Obj:= Eval('__import__("threading").active_count()>1');
+    if Assigned(Obj) then
+    try
+      ValueToRecord(Obj, R);
+      FAnyPythonThreadsCached:= R.Val=TAppPyEventValue.True;
+    finally
+      FEngine.Py_XDECREF(Obj);
+    end;
+  end;
+  Result:= FInited and FAnyPythonThreadsCached;
 end;
 
 procedure TAppPython.ReleaseGILForIdleWait;

@@ -76,11 +76,15 @@ begin
   //from a Python worker thread WITH the GIL held (the normal state there)
   //while the idle GIL release has the main thread waiting GIL-less, the
   //two threads wait on each other forever: a deadlock. Stock hid this by
-  //never releasing the GIL at all. Warn loudly; the plugin must move such
-  //calls to the main thread (timer/command callbacks).
-  if (MainThreadID<>TThread.CurrentThread.ThreadID)
+  //never releasing the GIL at all. Fail FAST (do not send) instead of
+  //logging and deadlocking; GetCurrentThreadId avoids TThread.CurrentThread
+  //which allocates an external-thread object for foreign threads.
+  if (MainThreadID<>GetCurrentThreadId)
     and UiOps.PyReleaseGILWhenIdle then
-    MsgLogConsole('ERROR: app_proc(APP_PROC_SEND_MESSAGE) called from a worker thread while py_release_gil_when_idle is on: this can deadlock; use it on the main thread only');
+  begin
+    MsgLogConsole('ERROR: app_proc(APP_PROC_SEND_MESSAGE) called from a worker thread while py_release_gil_when_idle is on: would deadlock, call refused; use it on the main thread only');
+    exit(0);
+  end;
   Result:= SendMessage(HWND(H), Cardinal(Msg), Param1, Param2);
 end;
 

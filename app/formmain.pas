@@ -3309,7 +3309,13 @@ begin
   // "py_release_gil_when_idle"): fixes plugin background threads being
   // starved while the app is idle. Must run after InitPyEngine and after
   // options are loaded; see TfmMain.AppOnIdle.
-  Application.OnIdle:= @AppOnIdle;
+  //AddOnIdleHandler(...,true), NOT the OnIdle property: our handler must
+  //run AFTER CudaText's TIdleTimer TimerAppIdle is re-armed. Idle handlers
+  //inserted with AsFirst=true sit at list index 0 and the chain iterates
+  //from the END of the list, so the LATER registration (this one, after
+  //TimerAppIdle's at Loaded-time) runs LAST -- the timer is armed before
+  //our blocking wait, keeping stock idle-work timing.
+  Application.AddOnIdleHandler(@AppOnIdle, true);
   {$ifndef windows}
   //Non-Windows widgetsets have no portable "wait for a message with the GIL
   //released" (that is what AppOnIdle does on Windows), so the idle loop would
@@ -3878,9 +3884,9 @@ end;
 procedure TfmMain.FormDestroy(Sender: TObject);
 begin
   //stop firing our idle GIL release during teardown (after StopAllTimers
-  //nothing needs it; AppPython's own destructor has a safety net anyway)
-  if Application.OnIdle = @AppOnIdle then
-    Application.OnIdle:= nil;
+  //nothing needs it); must be the FIRST statement: AppPython's destructor
+  //runs later (unit finalization) and must never see a release window
+  Application.RemoveOnIdleHandler(@AppOnIdle);
   {$ifndef windows}
   //stop the waker during teardown; the TTimer object itself is freed later
   //by its component owner (Self) in the inherited TComponent.Destroy
@@ -6719,6 +6725,11 @@ begin
 
   if not UiOps.PyReleaseGILWhenIdle then exit;
   if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
+  //Threads-gate: pay the wait/waker costs only while plugin background
+  //threads actually exist (poll cached ~1 s, see AnyPythonThreads). With
+  //no plugin threads the app is exactly stock: zero wakeups, zero extra
+  //latency, deep idle states preserved.
+  if not AppPython.AnyPythonThreads then exit;
 
   // The whole point of this handler: the engine's main thread OWNS the
   // interpreter lock whenever it is not running Python bytecode (nothing
@@ -6732,22 +6743,20 @@ begin
   // Windows: block until ANY message is queued -- the same condition the
   // stock wait (TWin32WidgetSet.AppWaitMessage, MsgWaitForMultipleObjects
   // with QS_ALLINPUT) blocks on -- but with the GIL released, so input
-  // latency is unchanged. Three deliberate details, all interlocked:
-  // - Capped at 1000 ms: Windows marks input our wait returned for as
-  //   "seen", and a second wait does not return for seen input -- without
-  //   the cap, LCL's own INFINITE AppWaitMessage (running right after us)
-  //   would not return for it, stalling the just-arrived message until
-  //   ANOTHER message arrived; the cap bounds that and everything behind
-  //   us (TIdleTimer arming, UpdateActions, RedrawMenus) to one second.
+  // latency is unchanged. Input our wait returns for is NOT marked "old"
+  // (only PeekMessage/GetMessage do that; a wait is not a queue check), so
+  // LCL's own INFINITE AppWaitMessage right after ours still returns for
+  // that same input immediately -- no stall, no dispatch gap. Two more
+  // deliberate details:
+  // - Capped at 250 ms: LCL's wait can additionally wake on its PRIVATE
+  //   wait handles (e.g. the second-instance event of ui_one_instance)
+  //   which our handle-less wait cannot see; the cap bounds how long such
+  //   an event waits for us (the 100 ms pipe-event timeout case is also
+  //   covered), and bounds the idle work queued behind us.
   // - WakeMainThread(nil) after EVERY return: posts a WM_NULL to the app,
-  //   so LCL's wait returns immediately and the message our wait already
-  //   saw gets dispatched now, not after the next unrelated message.
-  // - LCL's own wait can additionally wake on LCL-registered wait handles
-  //   (e.g. the second-instance event of ui_one_instance) / pipe-event
-  //   handlers (100 ms timeout); we cannot see those private handles, so
-  //   such events now wait for the 1 s cap instead of being instant --
-  //   acceptable for the second-instance handover, the only one CudaText
-  //   registers.
+  //   so even when our wait returned for a message, LCL's wait never sits
+  //   idle-blocked behind anything we already consumed interest in, and
+  //   WM_NULL dispatch also pumps CheckSynchronize/pipe events.
   //
   // Other widgetsets (gtk2/gtk3/qt5/qt6/cocoa...): no portable "wait for
   // a message with the GIL released" exists, and LCL's AppWaitMessage on
@@ -6778,14 +6787,20 @@ begin
   // by the LCL widgetset bindings CudaText links against, and LCL gtk2
   // installs its own poll function already; see the audit's platform
   // section. This is the deliberate 80/20 compromise.
+  // macOS/cocoa honesty note: this waker buys almost nothing there --
+  // LCL Cocoa AppWaitMessage blocks inside nextEvent(distantFuture), a
+  // waker NSTimer fire runs its callback inside that blocked wait but
+  // does not return it, so Idle (and the Sleep(10) handover) is re-
+  // entered only after real NSEvents. The threads-gate above keeps even
+  // that harmless (no churn with no plugin threads); a real macOS fix
+  // needs run-loop observers in the widgetset -- out of scope here.
   AppPython.ReleaseGILForIdleWait;
   try
     {$ifdef windows}
-    if Windows.MsgWaitForMultipleObjects(0, nil, false, 1000, QS_ALLINPUT)=WAIT_FAILED then
+    if Windows.MsgWaitForMultipleObjects(0, nil, false, 250, QS_ALLINPUT)=WAIT_FAILED then
       Sleep(1);
-    //Wake the LCL loop so its own INFINITE wait does not sit on input we
-    //already "saw" (see the comment above); win32 WakeMainThread posts
-    //WM_NULL to the app window. Harmless on a timeout wake as well.
+    //Wake the LCL loop (see the comment above); win32 WakeMainThread
+    //posts WM_NULL to the app window. Harmless on a timeout wake as well.
     WakeMainThread(nil);
     {$else}
     Sleep(10);
@@ -6821,7 +6836,8 @@ begin
 
   if (TimerGILWaker=nil)
     and UiOps.PyReleaseGILWhenIdle
-    and (AppPython<>nil) and AppPython.Inited then
+    and (AppPython<>nil) and AppPython.Inited
+    and AppPython.AnyPythonThreads then //create only when plugin threads exist
   try
     //TTimer.UpdateTimer can raise EOutOfResources when the widgetset
     //cannot create a native timer (documented LCL behavior; some
@@ -6839,7 +6855,17 @@ begin
   end;
 
   if TimerGILWaker<>nil then
-    TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
+    //UpdateTimer can raise EOutOfResources here too (KillTimer+CreateTimer
+    //run on the off->on toggle when native timer slots are exhausted); the
+    //creation try/except above does not cover this line, and an exception
+    //from inside OnIdle escapes to an LCL error dialog every idle tick.
+    //Latch the failure like the creation path does and degrade quietly.
+    try
+      TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
+    except
+      on EOutOfResources do
+        FGILWakerFailed:= true;
+    end;
 end;
 {$endif}
 
