@@ -6715,11 +6715,13 @@ begin
   Done:= true;
 
   {$ifndef windows}
-  //Sync the waker with the CURRENT option value: "settings: reload/apply
-  //config" re-reads user.json at runtime. Without this sync, enabling the
-  //option at runtime would be ineffective on non-Windows (no waker -> the
-  //loop sleeps inside AppWaitMessage with the GIL back in hand), and
-  //disabling it would leave a no-op 15 ms timer running forever.
+  //Sync the waker with the CURRENT option value AND the threads-gate
+  //(EnsureGILWaker owns both checks). This must run BEFORE the exits
+  //below: when the last plugin thread dies or the option is turned off,
+  //disabling the waker is exactly EnsureGILWaker's job -- placing it
+  //after the gate exit would leave the 15 ms no-op wakeups running
+  //forever. The option-first short-circuit inside keeps option-off
+  //free; the 1 Hz poll keeps it near-free otherwise.
   EnsureGILWaker;
   {$endif}
 
@@ -6834,10 +6836,30 @@ begin
     //Sleep(10) handover still runs whenever the loop wakes for other
     //reasons (plugin polls, status timers), strictly better than stock.
 
-  if (TimerGILWaker=nil)
-    and UiOps.PyReleaseGILWhenIdle
+  //One gate for BOTH the creation and the enabled-sync -- the option first
+  //so option-off never even reaches the 1 Hz AnyPythonThreads poll
+  //(FPC short-circuits 'and'), then the threads-gate: without it here, a
+  //waker that was ever created would be re-enabled on every idle tick
+  //forever after the last plugin thread exits -- ~66 no-op wakeups/s with
+  //the actual feature gated off, precisely the idle cost the gate exists
+  //to remove.
+  if not (UiOps.PyReleaseGILWhenIdle
     and (AppPython<>nil) and AppPython.Inited
-    and AppPython.AnyPythonThreads then //create only when plugin threads exist
+    and AppPython.AnyPythonThreads) then
+  begin
+    if (TimerGILWaker<>nil) and TimerGILWaker.Enabled then
+      //disabling also goes through UpdateTimer/KillTimer, so keep the
+      //EOutOfResources containment here (latch + degrade quietly)
+      try
+        TimerGILWaker.Enabled:= false;
+      except
+        on EOutOfResources do
+          FGILWakerFailed:= true;
+      end;
+    exit;
+  end;
+
+  if TimerGILWaker=nil then
   try
     //TTimer.UpdateTimer can raise EOutOfResources when the widgetset
     //cannot create a native timer (documented LCL behavior; some
@@ -6853,19 +6875,6 @@ begin
     on EOutOfResources do
       FGILWakerFailed:= true; //degraded mode; do not retry (see above)
   end;
-
-  if TimerGILWaker<>nil then
-    //UpdateTimer can raise EOutOfResources here too (KillTimer+CreateTimer
-    //run on the off->on toggle when native timer slots are exhausted); the
-    //creation try/except above does not cover this line, and an exception
-    //from inside OnIdle escapes to an LCL error dialog every idle tick.
-    //Latch the failure like the creation path does and degrade quietly.
-    try
-      TimerGILWaker.Enabled:= UiOps.PyReleaseGILWhenIdle;
-    except
-      on EOutOfResources do
-        FGILWakerFailed:= true;
-    end;
 end;
 {$endif}
 

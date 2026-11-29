@@ -215,7 +215,6 @@ const
   cPollInterval = 1000; //ms; the poll is a Python call, keep it rare
 var
   R: TAppPyEventResult;
-  Obj: PPyObject;
 begin
   //Gate for the idle GIL release (and the non-Windows waker): release the
   //lock only while plugin background threads actually exist, so users with
@@ -226,14 +225,13 @@ begin
   if FInited and (GetTickCount64-FLastThreadPollTs>cPollInterval) then
   begin
     FLastThreadPollTs:= GetTickCount64;
-    Obj:= Eval('__import__("threading").active_count()>1');
-    if Assigned(Obj) then
-    try
-      ValueToRecord(Obj, R);
-      FAnyPythonThreadsCached:= R.Val=TAppPyEventValue.True;
-    finally
-      FEngine.Py_XDECREF(Obj);
-    end;
+    //ValueToRecord CONSUMES its argument (its own finally decrefs it) --
+    //the stock MethodEvalEx caller relies on exactly that contract. Do not
+    //add a second Py_XDECREF around it: one surplus release per poll would
+    //slowly corrupt the True/False singleton on CPython <=3.11 where the
+    //bools are mortal (on 3.12+ they are immortal and the bug is silent).
+    ValueToRecord(Eval('__import__("threading").active_count()>1'), R);
+    FAnyPythonThreadsCached:= R.Val=TAppPyEventValue.True;
   end;
   Result:= FInited and FAnyPythonThreadsCached;
 end;
