@@ -452,6 +452,7 @@ type
     TimerMouseStop: TTimer;
     TimerStatusWork: TTimer;
     TimerAppIdle: TIdleTimer;
+    TimerGILWaker: TTimer; //non-Windows: keeps LCL loop awake so AppOnIdle can hand over the GIL periodically
     ImageListTabs: TImageList;
     ImageListSide: TImageList;
     ImageListBm: TImageList;
@@ -564,6 +565,7 @@ type
       const ARect: TRect; var ACanDraw: boolean);
     procedure TimerAppIdleTimer(Sender: TObject);
     procedure TimerCmdTimer(Sender: TObject);
+    procedure TimerGILWakerTimer(Sender: TObject);
     procedure TimerMouseStopTimer(Sender: TObject);
     procedure TimerShowFloatingTimer(Sender: TObject);
     procedure TimerTooltipTimer(Sender: TObject);
@@ -3304,6 +3306,26 @@ begin
   // starved while the app is idle. Must run after InitPyEngine and after
   // options are loaded; see TfmMain.AppOnIdle.
   Application.OnIdle:= @AppOnIdle;
+  {$ifndef windows}
+  //Non-Windows widgetsets have no portable "wait for a message with the GIL
+  //released" (that is what AppOnIdle does on Windows), so the idle loop would
+  //otherwise fall asleep inside the widgetset's AppWaitMessage with the GIL
+  //back in hand for up to the next timer tick -- starving plugin background
+  //threads again. This no-op waker timer (created only when the option is on)
+  //guarantees the LCL loop wakes every 15 ms; each wake re-enters Idle, where
+  //AppOnIdle hands the GIL over for its Sleep(10). Steady duty cycle ~66%,
+  //the plugin-heartbeat guarantee, built into the host. It fires only while
+  //the app is idle (it lives in the main form; cost is one glib/Qt/Cocoa
+  //dispatch per 15 ms, well under 0.1% CPU).
+  if UiOps.PyReleaseGILWhenIdle then
+  begin
+    TimerGILWaker:= TTimer.Create(Self);
+    TimerGILWaker.Name:= 'TimerGILWaker';
+    TimerGILWaker.Interval:= 15;
+    TimerGILWaker.OnTimer:= @TimerGILWakerTimer;
+    TimerGILWaker.Enabled:= true;
+  end;
+  {$endif}
 
   if not AppManagerThread.Finished then
     AppManagerThread.WaitFor; //before LoadPlugins (for LexerDetecter)
@@ -3797,6 +3819,10 @@ begin
   TimerTreeFill.Enabled:= false;
   TimerAppIdle.Enabled:= false;
   TimerCmd.Enabled:= false;
+  {$ifndef windows}
+  if TimerGILWaker<>nil then
+    TimerGILWaker.Enabled:= false;
+  {$endif}
 end;
 
 procedure TfmMain.UpdateSidebarButtonOverlay;
@@ -3852,6 +3878,12 @@ begin
   //nothing needs it; AppPython's own destructor has a safety net anyway)
   if Application.OnIdle = @AppOnIdle then
     Application.OnIdle:= nil;
+  {$ifndef windows}
+  //waker timer is owned by Self (FreeAndNil by the form stream); disable now
+  //so it stops firing during teardown
+  if TimerGILWaker<>nil then
+    TimerGILWaker.Enabled:= false;
+  {$endif}
 
   CloseFormAutoCompletion;
 
@@ -6677,11 +6709,17 @@ begin
   // the GIL released, waking the instant ANY message is queued -- input
   // latency is unchanged.
   //
-  // Other widgetsets: no portable "wait for a message with the GIL
-  // released", so a short bounded sleep (the same plain Sleep the stock
-  // app already calls on every platform) -- plugin timers, e.g. the
-  // differ's GIL heartbeat, keep waking the loop, and the lock is free
-  // for the sleep's duration.
+  // Other widgetsets (gtk2/gtk3/qt5/qt6/cocoa...): no portable "wait for
+  // a message with the GIL released" exists, so do a bounded Sleep(10)
+  // with the lock given up, then return; LCL's own AppWaitMessage does
+  // its normal blocking wait right after us with the lock back in hand.
+  // To keep that stock wait SHORT, DoOps_OnCreate also installs the no-op
+  // TimerGILWaker (15 ms) on these platforms: it wakes the LCL loop every
+  // 15 ms, each wake runs Idle, and each Idle hands the lock over for the
+  // Sleep(10) -- a steady ~66% duty cycle for plugin background threads,
+  // the plugin-heartbeat guarantee without needing any plugin timer. Input
+  // latency is unchanged: everything here runs only when LCL itself found
+  // the message queue empty (the app is idle).
   AppPython.ReleaseGILForIdleWait;
   try
     {$ifdef windows}
@@ -6693,6 +6731,12 @@ begin
   finally
     AppPython.ReacquireGILAfterIdleWait;
   end;
+end;
+
+procedure TfmMain.TimerGILWakerTimer(Sender: TObject);
+begin
+  //intentionally empty: the timer exists only to wake the LCL main loop
+  //(see DoOps_OnCreate); the GIL handover itself happens in AppOnIdle
 end;
 
 procedure TfmMain.DisablePluginMenuItems(AddFindLibraryItem: boolean);
