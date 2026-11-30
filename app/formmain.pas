@@ -6727,11 +6727,19 @@ begin
 
   if not UiOps.PyReleaseGILWhenIdle then exit;
   if (AppPython=nil) or (not AppPython.CanReleaseGILForIdle) then exit;
-  //Threads-gate: pay the wait/waker costs only while plugin background
-  //threads actually exist (poll cached ~1 s, see AnyPythonThreads). With
-  //no plugin threads the app is exactly stock: zero wakeups, zero extra
-  //latency, deep idle states preserved.
+  {$ifndef windows}
+  //Threads-gate, NON-Windows only: the 15 ms waker below fires ~66 no-op
+  //wakeups/s once created, so the gate exists to stop that while no plugin
+  //threads run (poll cached ~1 s, see AnyPythonThreads). On Windows this
+  //gate has no job and was a measured regression: the idle handover there
+  //is FREE (the loop blocks in a wait anyway -- dropping the GIL around
+  //it adds nothing), so the gate only added a ~1 s onset delay per thread
+  //burst plus a main-thread Eval competing with workers for the lock --
+  //the exact 40 s -> 109 s slowdown reported on Windows. Ungated, the
+  //Windows wait below hands the GIL over from the FIRST idle tick, like
+  //the original GIL1 shape the fast builds used.
   if not AppPython.AnyPythonThreads then exit;
+  {$endif}
 
   // The whole point of this handler: the engine's main thread OWNS the
   // interpreter lock whenever it is not running Python bytecode (nothing

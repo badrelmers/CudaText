@@ -1776,10 +1776,12 @@
   //starve; see TfmMain.AppOnIdle). True fixes it; false restores the old
   //lock behavior exactly.
   "py_release_gil_when_idle": true,
-  // The handover is threads-gated (_thread._count()>0, polled ~1 Hz):
-  // with no plugin threads the app is exactly stock. A thread that just
-  // started may wait up to ~1-2 s (poll + idle wake) before the handover
-  // begins; threads shorter than that never benefit. While a worker thread
+  // Windows: the handover is immediate -- the main loop blocks in a wait
+  // anyway, so releasing the GIL around it costs nothing and starts with
+  // the first idle tick. Linux/macOS/other: threads-gated
+  // (_thread._count()>0, polled ~1 Hz) because the 15 ms keep-awake timer
+  // must not churn with no threads; a just-started thread may wait ~1-2 s
+  // (poll + idle wake) before the handover begins. While a worker thread
   // holds the GIL inside one long C call (a huge regex, a big json.loads),
   // the UI thread's next Python entry can block until that call ends --
   // inherent to releasing the lock at all.
