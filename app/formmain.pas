@@ -6756,17 +6756,20 @@ begin
   // latency is unchanged. Input our wait returns for is NOT marked "old"
   // (only PeekMessage/GetMessage do that; a wait is not a queue check), so
   // LCL's own INFINITE AppWaitMessage right after ours still returns for
-  // that same input immediately -- no stall, no dispatch gap. Two more
-  // deliberate details:
-  // - Capped at 250 ms: LCL's wait can additionally wake on its PRIVATE
-  //   wait handles (e.g. the second-instance event of ui_one_instance)
-  //   which our handle-less wait cannot see; the cap bounds how long such
-  //   an event waits for us (the 100 ms pipe-event timeout case is also
-  //   covered), and bounds the idle work queued behind us.
-  // - WakeMainThread(nil) after EVERY return: posts a WM_NULL to the app,
-  //   so even when our wait returned for a message, LCL's wait never sits
-  //   idle-blocked behind anything we already consumed interest in, and
-  //   WM_NULL dispatch also pumps CheckSynchronize/pipe events.
+  // that same input immediately -- no stall, no dispatch gap.
+  // Round-12 note: this wait is EXACTLY the round-1 (GIL1) shape again --
+  // INFINITE, no cap, no self-wake. GIL1 is the user's measured fast
+  // reference (40 s vs 109 s on Windows); after GIL11 removed the
+  // threads-gate, the 250 ms cap and the WM_NULL self-wake were the LAST
+  // Windows deltas vs GIL1, and this round removes them. What the cap was
+  // for: LCL's own wait can wake on its PRIVATE wait handles
+  // (second-instance event, pipe events) which our handle-less wait
+  // cannot see; that latency is real but secondary -- LCL's AppWaitMessage
+  // right after us still waits on those handles, so such events are seen
+  // one idle-cycle later at worst. What the self-wake was for: a cadence
+  // guarantee in total silence; with INFINITE that is void -- the lock
+  // stays released until real input arrives, which is the maximum
+  // handover any build can give plugin worker threads.
   //
   // Other widgetsets (gtk2/gtk3/qt5/qt6/cocoa...): no portable "wait for
   // a message with the GIL released" exists, and LCL's AppWaitMessage on
@@ -6807,11 +6810,14 @@ begin
   AppPython.ReleaseGILForIdleWait;
   try
     {$ifdef windows}
-    if Windows.MsgWaitForMultipleObjects(0, nil, false, 250, QS_ALLINPUT)=WAIT_FAILED then
+    //EXACTLY the GIL1 shape (the user's fast reference): INFINITE wait,
+    //no timeout cap, no self-wake. The GIL is simply given up for as
+    //long as no input exists. (250 ms cap + WakeMainThread were the two
+    //GIL8 additions that remained on Windows after GIL11; both are
+    //gone. WAIT_FAILED still can't happen with zero handles, the Sleep
+    //is kept as the original belt-and-braces.)
+    if Windows.MsgWaitForMultipleObjects(0, nil, false, INFINITE, QS_ALLINPUT)=WAIT_FAILED then
       Sleep(1);
-    //Wake the LCL loop (see the comment above); win32 WakeMainThread
-    //posts WM_NULL to the app window. Harmless on a timeout wake as well.
-    WakeMainThread(nil);
     {$else}
     Sleep(10);
     {$endif}
