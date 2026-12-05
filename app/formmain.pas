@@ -2089,13 +2089,17 @@ end;
 procedure TAppNotifThread.SyncWatchedFiles;
 //collect filenames of all editor frames, pass them to proc_dirwatch;
 //watcher registers folders for ReadDirectoryChangesW (issue #6328),
-//old polling loop then skips these files (see HandleOneFrame)
+//old polling loop then skips these files (see HandleOneFrame).
+//Also pushes ui_notif_time to the watcher, so its poll fallback interval
+//follows the option live (option change applies without restart)
 var
   List: TStringList;
   i: integer;
   Frame: TEditorFrame;
 begin
   if not DirWatchActiveForApp then exit;
+
+  DirWatchSetPollInterval(UiOps.NotificationTimeSeconds*1000);
 
   List:= TStringList.Create;
   try
@@ -2207,15 +2211,15 @@ begin
 end;
 
 procedure TfmMain.DirWatchPluginEventCallback(const ACallback, AUserTag: string; const AInfo: TDirWatchInfo);
-//called from proc_dirwatch (via Synchronize, main thread) for folder
-//watches registered by Python plugins via dirwatch_proc()
+//called from proc_dirwatch (via Synchronize, main thread) for watches
+//registered by Python plugins via dirwatch_proc()
 begin
   if ACallback='' then exit;
   DoPyCallbackFromAPI(
     ACallback,
     [AppVariant(AUserTag), AppVariant(AInfo.Path), AppVariant(AInfo.Filename),
-     AppVariant(AInfo.Action), AppVariant(Ord(AInfo.Native))],
-    ['tag', 'path', 'filename', 'action', 'native']
+     AppVariant(AInfo.Action), AppVariant(Ord(AInfo.Native)), AppVariant(Ord(AInfo.IsDir))],
+    ['tag', 'path', 'filename', 'action', 'native', 'is_dir']
     );
 end;
 

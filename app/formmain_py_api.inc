@@ -9959,37 +9959,64 @@ begin
 end;
 
 
-//dirwatch_proc(id, callback, folder='', tag='')
+//dirwatch_proc(id, callback, folder='', tag='', recursive=False,
+//              fallback=True, interval=0, filter=0, filename='')
 //  id: DIRWATCH_START/STOP/DELETE/GET_STATE
 //  callback: for START, 'module=X;func=Y' or callable; ignored otherwise.
-//    callback is called as callback(tag, path, filename, action, native)
-//    (all strings except action/native ints) in the main thread
-//  folder: for START, folder to watch (non-recursive)
+//    callback is called as callback(tag, path, filename, action, native, is_dir)
+//    in the main thread (see DIRWATCH_EVENT_* and DIRWATCH_NOTIFY_*)
+//  folder: for START, folder to watch
 //  tag: for START, arbitrary string passed back to callback
+//  recursive: for START, watch subfolders too; events then carry relative
+//    subpaths in "filename" (Windows native API watches the whole subtree
+//    with a single handle; polling scans the tree recursively)
+//  fallback: for START, when native API fails for the folder (e.g. some
+//    network shares), keep watching by polling; if False, the watch is
+//    dropped and the callback gets a single DIRWATCH_EVENT_ERROR event
+//  interval: for START, poll interval in msec, used by the poll fallback
+//    (and always on non-Windows); 0 means "use app interval" (option
+//    ui_notif_time); values below 50 are raised to 50
+//  filter: for START, OR-ed DIRWATCH_NOTIFY_* mask of changes to report;
+//    0 means the default mask. Polling fallback can only detect:
+//    FILE_NAME, DIR_NAME, SIZE, LAST_WRITE; other bits need native API
+//  filename: for START, when not empty, only events for this filename
+//    are reported (case-insensitive); for recursive watches it must match
+//    the whole relative subpath. So plugins can watch a single file, not
+//    the whole folder
 //returns: START: bool (True=watching started);
 //  STOP/DELETE: bool (True=callback was found and removed);
 //  GET_STATE: int DIRWATCH_STATE_*
 function api_dirwatch_proc(Self, Args: PPyObject): PPyObject; cdecl;
 var
   NIdAction: integer;
-  PtrCallback, PtrFolder, PtrTag: PChar;
-  StrCallback, StrFolder, StrTag: string;
+  PtrCallback, PtrFolder, PtrTag, PtrFilename: PChar;
+  StrCallback, StrFolder, StrTag, StrFilename: string;
+  NInterval, NFilter: integer;
+  bRecursive, bFallback: integer;
 begin
   with AppPython.Engine do
   begin
-    if Bool(PyArg_ParseTuple(Args, 'isss:dirwatch_proc',
-            @NIdAction, @PtrCallback, @PtrFolder, @PtrTag)) then
+    if Bool(PyArg_ParseTuple(Args, 'isssiiiis:dirwatch_proc',
+            @NIdAction, @PtrCallback, @PtrFolder, @PtrTag,
+            @bRecursive, @bFallback, @NInterval, @NFilter, @PtrFilename)) then
     begin
       StrCallback:= string(PtrCallback);
       StrFolder:= string(PtrFolder);
       StrTag:= string(PtrTag);
+      StrFilename:= string(PtrFilename);
 
       case NIdAction of
         DIRWATCH_START:
           begin
             if StrCallback='' then
               exit(PyBool_FromLong(0));
-            exit(PyBool_FromLong(Ord(DirWatchAddFolder(StrFolder, StrCallback, StrTag))));
+            exit(PyBool_FromLong(Ord(DirWatchAddFolder(
+              StrFolder, StrCallback, StrTag,
+              bRecursive<>0,
+              bFallback<>0,
+              NInterval,
+              NFilter,
+              StrFilename))));
           end;
 
         DIRWATCH_STOP,

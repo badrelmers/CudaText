@@ -217,6 +217,7 @@
   //  "poll": only periodic time-stamp polling (like old app versions,
   //          most compatible)
   //Other OSes always use polling. Changing requires app restart.
+  //Polling fallback interval is taken from option "ui_notif_time".
   "file_watch": "auto",
 
   //[File/Detection]
