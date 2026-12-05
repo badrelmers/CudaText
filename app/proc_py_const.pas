@@ -664,6 +664,12 @@ const
   TIMER_STOP      = 2;
   TIMER_DELETE    = 3;
 
+  //dirwatch_proc(), see proc_dirwatch.pas
+  DIRWATCH_START     = 0;
+  DIRWATCH_STOP      = 1;
+  DIRWATCH_DELETE    = 2;
+  DIRWATCH_GET_STATE = 3;
+
   COMMANDS_USUAL   = 1;
   COMMANDS_PLUGINS = 2;
   COMMANDS_LEXERS  = 4;

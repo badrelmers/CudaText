@@ -9959,6 +9959,56 @@ begin
 end;
 
 
+//dirwatch_proc(id, callback, folder='', tag='')
+//  id: DIRWATCH_START/STOP/DELETE/GET_STATE
+//  callback: for START, 'module=X;func=Y' or callable; ignored otherwise.
+//    callback is called as callback(tag, path, filename, action, native)
+//    (all strings except action/native ints) in the main thread
+//  folder: for START, folder to watch (non-recursive)
+//  tag: for START, arbitrary string passed back to callback
+//returns: START: bool (True=watching started);
+//  STOP/DELETE: bool (True=callback was found and removed);
+//  GET_STATE: int DIRWATCH_STATE_*
+function api_dirwatch_proc(Self, Args: PPyObject): PPyObject; cdecl;
+var
+  NIdAction: integer;
+  PtrCallback, PtrFolder, PtrTag: PChar;
+  StrCallback, StrFolder, StrTag: string;
+begin
+  with AppPython.Engine do
+  begin
+    if Bool(PyArg_ParseTuple(Args, 'isss:dirwatch_proc',
+            @NIdAction, @PtrCallback, @PtrFolder, @PtrTag)) then
+    begin
+      StrCallback:= string(PtrCallback);
+      StrFolder:= string(PtrFolder);
+      StrTag:= string(PtrTag);
+
+      case NIdAction of
+        DIRWATCH_START:
+          begin
+            if StrCallback='' then
+              exit(PyBool_FromLong(0));
+            exit(PyBool_FromLong(Ord(DirWatchAddFolder(StrFolder, StrCallback, StrTag))));
+          end;
+
+        DIRWATCH_STOP,
+        DIRWATCH_DELETE:
+          exit(PyBool_FromLong(Ord(DirWatchRemoveByTag(StrCallback))));
+
+        DIRWATCH_GET_STATE:
+          exit(PyLong_FromLong(DirWatchState));
+
+        else
+          Result:= ReturnNone;
+      end;
+    end
+    else
+      Result:= ReturnNone;
+  end;
+end;
+
+
 //toolbar_proc(id_toolbar, id_action, text="", text2="", command="", index=-1, index2=-1)
 function api_toolbar_proc(Self, Args: PPyObject): PPyObject; cdecl;
 var
@@ -11563,6 +11613,7 @@ begin
     AddMethod('canvas_proc', @api_canvas_proc, '');
     AddMethod('bitmap_proc', @api_bitmap_proc, '');
     AddMethod('timer_proc', @api_timer_proc, '');
+    AddMethod('dirwatch_proc', @api_dirwatch_proc, '');
     AddMethod('dlg_proc', @api_dlg_proc, '');
     AddMethod('imagelist_proc', @api_imagelist_proc, '');
     AddMethod('image_proc', @api_image_proc, '');

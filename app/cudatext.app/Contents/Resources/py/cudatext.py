@@ -142,6 +142,21 @@ TIMER_START_ONE = 1
 TIMER_STOP      = 2
 TIMER_DELETE    = 3
 
+DIRWATCH_START     = 0
+DIRWATCH_STOP      = 1
+DIRWATCH_DELETE    = 2
+DIRWATCH_GET_STATE = 3
+
+DIRWATCH_STATE_OFF           = 0
+DIRWATCH_STATE_POLL_ONLY     = 1
+DIRWATCH_STATE_NATIVE        = 2
+DIRWATCH_STATE_NATIVE_FALLBACK = 3
+
+DIRWATCH_EVENT_ADDED    = 0
+DIRWATCH_EVENT_REMOVED  = 1
+DIRWATCH_EVENT_MODIFIED = 2
+DIRWATCH_EVENT_RENAMED  = 3
+
 LOG_CLEAR           = 0
 LOG_ADD             = 1
 LOG_SET_REGEX       = 3
@@ -1490,6 +1505,50 @@ def timer_proc(id, callback, interval, tag=''):
         #don't keep the callback pinned
         _timer_pins.discard(sid_callback)
         _one_shot.discard(sid_callback)
+        _pin_release(sid_callback)
+    return res
+
+
+_dirwatch_pins = set()  # sid of currently registered dirwatch callbacks
+
+def _dirwatch_callback_proxy(info='', tag='', path='', filename='', action=-1, native=0):
+    cb = _live.get(info)
+    if cb is None:
+        return
+    return cb(tag, path, filename, action, native)
+
+def dirwatch_proc(id, callback, folder='', tag=''):
+    """Watch folder for file changes (issue #6328). Windows: ReadDirectoryChangesW
+    with automatic polling fallback for folders which reject the API (e.g. some
+    network shares). Other OSes: polling.
+
+    id: DIRWATCH_START / DIRWATCH_STOP / DIRWATCH_DELETE / DIRWATCH_GET_STATE
+    callback: for START, callable(tag, path, filename, action, native) or
+        'module=X;func=Y' string; action is one of DIRWATCH_EVENT_*;
+        native is 1 when the event came from the OS API, 0 when from polling.
+        Callback runs in the main thread, it's safe to use the full API.
+    folder: for START, folder to watch (non-recursive)
+    tag: for START, arbitrary string passed back to callback
+
+    One callback string watches one folder; calling START again with the same
+    callback moves it to the new folder.
+    """
+    started = False
+    if callable(callback):
+        sid_callback = str(callback)
+        if id in (DIRWATCH_STOP, DIRWATCH_DELETE):
+            _dirwatch_pins.discard(sid_callback)
+            _pin_release(sid_callback)
+        else:
+            _live[sid_callback] = callback
+            _dirwatch_pins.add(sid_callback)
+            started = True
+        callback = 'module={};func=_dirwatch_callback_proxy;info="{}";'.format(__name__, sid_callback)
+    res = ct.dirwatch_proc(id, callback, folder, tag)
+    if started and not res:
+        #engine did not register the watch (bad folder, app terminating):
+        #don't keep the callback pinned
+        _dirwatch_pins.discard(sid_callback)
         _pin_release(sid_callback)
     return res
 
